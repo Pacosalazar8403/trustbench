@@ -1,6 +1,6 @@
 [project]
 name = "trustbench"
-version = "0.1.0"
+version = "0.2.0"
 description = "A statistical regression gate for LLM and RAG systems."
 readme = "README.md"
 authors = [
