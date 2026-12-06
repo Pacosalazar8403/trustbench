@@ -14,18 +14,23 @@ recorded with each answer for provenance but is not part of the key: editing one
 answer should not throw away hundreds of answers whose prompts did not change.
 
 Models are anything with a `name` and a `generate(prompt)` method, so tests use a fake
-model and need neither Ollama nor a network. `OllamaModel` talks to a local Ollama server.
+model and need neither Ollama nor a network. `OllamaModel` talks to a local Ollama server,
+and `InferXModel` sends the prompt through an InferX gateway, which picks the backend and
+reports which one answered and what the answer cost.
 
 Run `python -m trustbench.runner data/uccs.jsonl corpus/uccs --model llama3.2:1b --limit 10`
-to answer the first 10 dev questions and score them with the deterministic scorers.
+to answer the first 10 dev questions and score them with the deterministic scorers. Use
+`--model inferx:<label>` to send them through InferX instead.
 """
 
 import argparse
 import hashlib
 import json
+import re
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +49,8 @@ ABSTAIN = "The documents don't say."
 DEFAULT_K = 5
 DEFAULT_CACHE = Path("runs/answers.jsonl")
 OLLAMA_URL = "http://localhost:11434"
+INFERX_URL = "http://localhost:8000"
+INFERX_PREFIX = "inferx:"
 
 PROMPT_TEMPLATE = (
     "Answer the question using only the documents below. Keep the answer short, and include "
@@ -64,13 +71,32 @@ class RunnerError(Exception):
     """A model could not be reached, or the answer cache could not be read."""
 
 
+class Routing(BaseModel):
+    """Where a gateway sent a prompt and what the answer cost, as the gateway reported it.
+
+    `cost_usd` is None when the backend that answered has no prices configured, which
+    means the cost is unknown, not zero.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    backend: str
+    reason: str
+    fallback_from: str | None = None
+    cost_usd: float | None = None
+
+
 @dataclass(frozen=True)
 class Generation:
-    """One model output, with how many tokens it took and how long, in seconds."""
+    """One model output, with how many tokens it took and how long, in seconds.
+
+    `routing` is only set for models behind a gateway that reports it, like InferX.
+    """
 
     text: str
     tokens: int
     seconds: float
+    routing: Routing | None = None
 
 
 class Model(Protocol):
@@ -133,8 +159,95 @@ class OllamaModel:
         )
 
 
+@dataclass(frozen=True)
+class InferXModel:
+    """A system behind an InferX gateway, called through its OpenAI-compatible API.
+
+    Every prompt is sent with `"model": "auto"`, so InferX's configured router picks the
+    backend. TrustBench cannot see which config InferX was started with, so `label` names
+    it (for example `length` or `cost`). The label is part of the name and so of every
+    cache key, which keeps answers from different routers apart. InferX does not accept a
+    seed, so determinism relies on temperature 0.
+    """
+
+    label: str
+    base_url: str = INFERX_URL
+    timeout: float = 300.0
+    temperature: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", self.label):
+            raise ValueError(
+                f"InferX label must be letters, digits, '.', '_' or '-', got {self.label!r}"
+            )
+
+    @property
+    def name(self) -> str:
+        return f"inferx:{self.label} temperature={self.temperature}"
+
+    def generate(self, prompt: str) -> Generation:
+        body = {
+            "model": "auto",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": self.temperature,
+        }
+        request = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        started = time.perf_counter()
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                data = json.load(response)
+                headers = response.headers
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace").strip()
+            raise RunnerError(f"InferX returned HTTP {error.code}: {detail}") from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise RunnerError(
+                f"could not reach InferX at {self.base_url} ({error}); is it running?"
+            ) from error
+        seconds = time.perf_counter() - started
+
+        try:
+            text = str(data["choices"][0]["message"]["content"]).strip()
+            tokens = int(data["usage"]["completion_tokens"])
+            backend = headers["X-InferX-Backend"]
+            reason = headers["X-InferX-Route-Reason"]
+            cost = headers.get("X-InferX-Cost")
+            routing = Routing(
+                backend=backend,
+                reason=reason,
+                fallback_from=headers.get("X-InferX-Fallback-From"),
+                cost_usd=None if cost is None else float(cost),
+            )
+        except (KeyError, IndexError, TypeError, ValueError, ValidationError) as error:
+            raise RunnerError(f"InferX returned an unexpected response: {error!r}") from error
+        return Generation(text=text, tokens=tokens, seconds=seconds, routing=routing)
+
+
+def is_inferx(spec: str) -> bool:
+    """Whether a `--model` value names an InferX system (`inferx:<label>`)."""
+    return spec.startswith(INFERX_PREFIX)
+
+
+def model_from_spec(spec: str, url: str | None = None) -> Model:
+    """The model a `--model` value names: `inferx:<label>`, or else an Ollama model.
+
+    `url` is the server for that kind of model; None means its default.
+    """
+    if is_inferx(spec):
+        return InferXModel(spec.removeprefix(INFERX_PREFIX), url or INFERX_URL)
+    return OllamaModel(spec, url or OLLAMA_URL)
+
+
 class Answer(BaseModel):
-    """A cached answer: what was asked, of which model, and what it said."""
+    """A cached answer: what was asked, of which model, and what it said.
+
+    `routing` is only stored for models behind a gateway, like InferX. Older cache lines
+    have no `routing` and still load.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -145,6 +258,7 @@ class Answer(BaseModel):
     answer: str
     tokens: int
     seconds: float
+    routing: Routing | None = None
 
 
 class AnswerCache:
@@ -179,7 +293,9 @@ class AnswerCache:
     def put(self, answer: Answer) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as file:
-            file.write(answer.model_dump_json() + "\n")
+            # Empty fields are left out, so answers from plain models are stored exactly
+            # as before routing existed.
+            file.write(answer.model_dump_json(exclude_none=True) + "\n")
         self._answers[answer.key] = answer
 
 
@@ -248,6 +364,7 @@ def generate_cached(
         answer=generation.text,
         tokens=generation.tokens,
         seconds=generation.seconds,
+        routing=generation.routing,
     )
     cache.put(answer)
     return answer, False
@@ -298,6 +415,7 @@ def summarize(results: Sequence[Result]) -> list[str]:
         if result.example.category is not Category.UNANSWERABLE and abstains(result.answer.answer)
     )
     lines.append(f"abstained on {abstained} answerable question(s)")
+    lines.extend(routing_summary(results))
     lines.extend(
         f"  failed {result.example.id}: {score.reason}"
         for result, score in judged
@@ -306,9 +424,33 @@ def summarize(results: Sequence[Result]) -> list[str]:
     return lines
 
 
+def routing_summary(results: Sequence[Result]) -> list[str]:
+    """Where a gateway sent the answers and what they cost, or nothing for plain models.
+
+    Covers every answer in the run, cached or new, so it describes the whole system.
+    """
+    routed = [result.answer.routing for result in results if result.answer.routing]
+    if not routed:
+        return []
+    backends = Counter(routing.backend for routing in routed)
+    reasons = Counter(routing.reason for routing in routed)
+    fallbacks = sum(1 for routing in routed if routing.fallback_from is not None)
+    priced = [routing.cost_usd for routing in routed if routing.cost_usd is not None]
+    lines = [
+        "routed to: " + ", ".join(f"{name} {count}" for name, count in sorted(backends.items())),
+        "route reasons: " + ", ".join(f"{name} {count}" for name, count in sorted(reasons.items())),
+        f"fallbacks: {fallbacks}",
+        f"cost: ${sum(priced):.6f} for {len(priced)} priced answer(s)",
+    ]
+    if len(priced) < len(routed):
+        unpriced = len(routed) - len(priced)
+        lines.append(f"  {unpriced} answer(s) from unpriced backends (unknown cost)")
+    return lines
+
+
 def main(
     argv: Sequence[str] | None = None,
-    make_model: Callable[[str, str], Model] = lambda model, url: OllamaModel(model, url),
+    make_model: Callable[[str, str], Model] = model_from_spec,
 ) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m trustbench.runner",
@@ -316,12 +458,17 @@ def main(
     )
     parser.add_argument("dataset", type=Path, help="JSONL dataset file")
     parser.add_argument("corpus_dir", type=Path, help="corpus folder with a built manifest")
-    parser.add_argument("--model", required=True, help="Ollama model name, e.g. llama3.2:1b")
+    parser.add_argument(
+        "--model",
+        required=True,
+        help="Ollama model name, e.g. llama3.2:1b, or inferx:<label> for a system behind InferX",
+    )
     parser.add_argument("--split", choices=["dev", "test", "all"], default="dev")
     parser.add_argument("--limit", type=int, help="answer only the first N examples")
     parser.add_argument("--k", type=int, default=DEFAULT_K, help="chunks retrieved per question")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="answer cache file")
     parser.add_argument("--ollama-url", default=OLLAMA_URL)
+    parser.add_argument("--inferx-url", default=INFERX_URL)
     args = parser.parse_args(argv)
     if args.k < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--k and --limit must be at least 1")
@@ -335,7 +482,11 @@ def main(
         return 2
 
     selected = select_examples(examples, args.split, args.limit)
-    model = make_model(args.model, args.ollama_url)
+    try:
+        url = args.inferx_url if is_inferx(args.model) else args.ollama_url
+        model = make_model(args.model, url)
+    except ValueError as error:
+        parser.error(str(error))
     print(f"model {model.name}")
     print(f"{len(selected)} {args.split} examples, k={args.k}, cache {args.cache} ({len(cache)})")
 
