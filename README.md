@@ -81,7 +81,9 @@ test, Holm correction, Wilson score intervals, and an exact power analysis. Ever
   and at the quote level (see "Retrieval" below)
 - Model runner: answers each question with a local model served by Ollama from the top 5
   BM25 chunks, caches every answer under a hash of the model, its settings, and the full
-  prompt, and scores the run with the deterministic scorers (see "Runner" below)
+  prompt, and scores the run with the deterministic scorers (see "Runner" below); it can
+  also send every prompt through an [InferX](https://github.com/Pacosalazar8403/inferx)
+  gateway and record which backend answered and what it cost
 - Regression gate: compares two models' cached answers with McNemar's exact test and a
   paired bootstrap, breaks the change down by category with Holm correction, reports
   what the comparison could have detected, and exits 1 only on a significant regression
@@ -371,6 +373,31 @@ Options: `--split dev|test|all` (default `dev`), `--limit N`, `--k N` (chunks pe
 question, default 5), and `--cache PATH` (default `runs/answers.jsonl`, which git
 ignores). Models are served locally by [Ollama](https://ollama.com) with temperature 0
 and a fixed seed, so a run needs no API key and sends no data anywhere.
+
+### Systems behind InferX
+
+`--model inferx:<label>` sends every prompt through an
+[InferX](https://github.com/Pacosalazar8403/inferx) gateway with `"model": "auto"`, so
+InferX's router picks the backend. That makes a routing policy, not just a model, the
+system under test:
+
+```bash
+uv run python -m trustbench.runner data/uccs.jsonl corpus/uccs --model inferx:cost \
+  --inferx-url http://localhost:8000
+```
+
+- **The label names InferX's config.** TrustBench cannot see which config InferX was
+  started with, so the label (letters, digits, `.`, `_`, `-`) is part of the model name
+  and of every cache key. Answers from different routers never mix, as long as each
+  label is only ever used with one config.
+- **Routing is recorded per answer.** The backend that answered, the route reason, any
+  fallback, and the `X-InferX-Cost` estimate are stored with each cached answer, and the
+  run ends with a summary: answers per backend, route reasons, fallbacks, and total
+  cost. An answer from a backend without prices has unknown cost, which is reported
+  separately rather than counted as zero.
+- **No seed.** InferX's API has no seed field, so determinism relies on temperature 0.
+- **`results` and `compare` accept the same `inferx:<label>` names,** so a router can be
+  exported, gated, and compared like a model.
 
 ### Answer cache
 
