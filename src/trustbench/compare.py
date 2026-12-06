@@ -35,9 +35,9 @@ from trustbench.runner import (
     DEFAULT_CACHE,
     DEFAULT_K,
     AnswerCache,
-    OllamaModel,
     RunnerError,
     cache_key,
+    model_from_spec,
     prompt_for,
     select_examples,
 )
@@ -243,8 +243,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("dataset", type=Path, help="JSONL dataset file")
     parser.add_argument("corpus_dir", type=Path, help="corpus folder with a built manifest")
-    parser.add_argument("--baseline", required=True, help="baseline Ollama model name")
-    parser.add_argument("--candidate", required=True, help="candidate Ollama model name")
+    parser.add_argument(
+        "--baseline", required=True, help="baseline Ollama model name, or inferx:<label>"
+    )
+    parser.add_argument(
+        "--candidate", required=True, help="candidate Ollama model name, or inferx:<label>"
+    )
     parser.add_argument("--split", choices=["dev", "test", "all"], default="dev")
     parser.add_argument("--k", type=int, default=DEFAULT_K, help="chunks retrieved per question")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="answer cache file")
@@ -252,6 +256,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.k < 1 or not 0 < args.alpha < 1:
         parser.error("--k must be at least 1 and --alpha between 0 and 1")
+    try:
+        names = {
+            role: model_from_spec(model).name
+            for role, model in (("baseline", args.baseline), ("candidate", args.candidate))
+        }
+    except ValueError as error:
+        parser.error(str(error))
 
     try:
         examples = select_examples(load_examples(args.dataset), args.split)
@@ -263,7 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     answers = {}
     for role, model in (("baseline", args.baseline), ("candidate", args.candidate)):
-        name = OllamaModel(model).name
+        name = names[role]
         print(f"{role:9}  {name}")
         answers[role], missing = load_answers(examples, index, cache, name, args.k)
         if missing:

@@ -28,7 +28,7 @@ from trustbench.corpus import MANIFEST_FILE, read_manifest
 from trustbench.dataset import DatasetError, dataset_version, load_examples
 from trustbench.evidence import CorpusError, load_corpus_text
 from trustbench.retrieval import build_index
-from trustbench.runner import DEFAULT_CACHE, DEFAULT_K, AnswerCache, OllamaModel, RunnerError
+from trustbench.runner import DEFAULT_CACHE, DEFAULT_K, AnswerCache, RunnerError, model_from_spec
 
 RESULTS_DIR = Path("results")
 
@@ -97,7 +97,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("dataset", type=Path, help="JSONL dataset file")
     parser.add_argument("corpus_dir", type=Path, help="corpus folder with a built manifest")
-    parser.add_argument("--model", required=True, help="Ollama model name, e.g. llama3.2:3b")
+    parser.add_argument(
+        "--model", required=True, help="Ollama model name, e.g. llama3.2:3b, or inferx:<label>"
+    )
     parser.add_argument("--split", choices=["dev", "test", "all"], default="dev")
     parser.add_argument("--k", type=int, default=DEFAULT_K, help="chunks retrieved per question")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="answer cache file")
@@ -107,6 +109,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.k < 1:
         parser.error("--k must be at least 1")
+    try:
+        name = model_from_spec(args.model).name
+    except ValueError as error:
+        parser.error(str(error))
 
     try:
         dataset = load_examples(args.dataset)
@@ -118,7 +124,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {error}")
         return 2
 
-    name = OllamaModel(args.model).name
     answers, missing = load_answers(examples, index, cache, name, args.k)
     if missing:
         print(
