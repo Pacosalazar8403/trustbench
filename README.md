@@ -397,7 +397,8 @@ uv run python -m trustbench.runner data/uccs.jsonl corpus/uccs --model inferx:co
   separately rather than counted as zero.
 - **No seed.** InferX's API has no seed field, so determinism relies on temperature 0.
 - **`results` and `compare` accept the same `inferx:<label>` names,** so a router can be
-  exported, gated, and compared like a model.
+  exported, gated, and compared like a model. See "InferX's routers on dev" below for
+  the first evaluation.
 
 ### Answer cache
 
@@ -467,6 +468,59 @@ citations make an invented answer look checked.
 - **Timings are from one laptop.** One 3b answer of 60 tokens took 192 seconds, which
   points to a stall on the machine rather than the model, so totals are not a reliable
   measure of model speed. The cache records seconds and tokens for every answer.
+
+### InferX's routers on dev
+
+[InferX](https://github.com/Pacosalazar8403/inferx) can route each request by prompt length or to the cheapest backend
+that fits it. Both routers were run through TrustBench with the same two models
+(llama3.2:1b and llama3.2:3b on Ollama) and InferX configs that differ only in their
+routing section; the configs and the script that runs everything are in InferX. The
+answers are in `results/dev-inferx-length.json` and `results/dev-inferx-cost.json`.
+
+**Sanity checks first.** On the 43 judged dev questions, the length router matches
+llama3.2:3b called directly, and the cost router matches llama3.2:1b called directly,
+with no disagreements in either pair. Sending prompts through the gateway did not
+change a single pass or fail.
+
+| Router | Routed to       | Judged passed | Unanswerable abstained | Answerable abstained | Cost of 158 answers* |
+|--------|-----------------|---------------|------------------------|----------------------|----------------------|
+| length | 3b for all 158  | 24 / 43 (56%) | 7 / 9                  | 44 / 149             | $0.0396              |
+| cost   | 1b for all 158  | 12 / 43 (28%) | 2 / 9                  | 5 / 149              | $0.0136              |
+
+\* Hypothetical prices: both models run locally for free, so InferX was configured as if
+1b cost $0.10 / $0.20 and 3b $0.30 / $0.60 per million input / output tokens. Costs are
+InferX's `X-InferX-Cost` estimates, summed by the runner.
+
+The gate's verdict is **REGRESSION**: the cost router wins 0 and loses 12 judged
+questions (McNemar p = 0.0005), and the paired bootstrap puts the change at -27.9
+points, from -41.9 to -14.0. It cut the hypothetical cost by two thirds and lost half of
+the judged passes, most of them unanswerable questions that 1b answers instead of
+saying the documents don't cover them.
+
+Why every request went to one model: every TrustBench prompt holds 5 retrieved chunks,
+so it is longer than the length router's 200-character threshold and goes to 3b. The
+cost router picks the cheapest model whose context window fits the prompt plus a
+512-token reply, which is 1b for every prompt (157 as the cheapest fit; one prompt's
+rough token estimate fit neither window, and the tie for largest went to 1b).
+
+The verdict can be reproduced from the committed results alone, without models or the
+corpus:
+
+```bash
+printf '[system]\nresults = "results/dev-inferx-length.json"\n' > /tmp/length.toml
+printf '[system]\nresults = "results/dev-inferx-cost.json"\n' > /tmp/cost.toml
+uv run python -m trustbench.gate data/uccs.jsonl --baseline /tmp/length.toml --candidate /tmp/cost.toml
+```
+
+Known limitations, on top of those of the comparison above:
+
+- **Each router sent all of its traffic to one model,** so this result largely restates
+  1b against 3b. It shows the gate catching a router that is cheaper but worse; a router
+  that splits traffic between models is the more interesting test, and comes later.
+- **The prices are hypothetical,** so the cost saving depends on the assumed 3 to 1 price
+  ratio. The routing and token counts do not.
+- **InferX sends no seed,** so these runs rely on temperature 0 alone. The sanity checks
+  found the same pass and fail results as the seeded direct runs.
 
 ## Comparing two systems
 
