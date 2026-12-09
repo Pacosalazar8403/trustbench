@@ -494,8 +494,8 @@ InferX's `X-InferX-Cost` estimates, summed by the runner.
 The gate's verdict is **REGRESSION**: the cost router wins 0 and loses 12 judged
 questions (McNemar p = 0.0005), and the paired bootstrap puts the change at -27.9
 points, from -41.9 to -14.0. It cut the hypothetical cost by two thirds and lost half of
-the judged passes, most of them unanswerable questions that 1b answers instead of
-saying the documents don't cover them.
+the judged passes. The largest group of losses, 5 of 12, is unanswerable questions
+that 1b answers instead of saying the documents don't cover them.
 
 Why every request went to one model: every TrustBench prompt holds 5 retrieved chunks,
 so it is longer than the length router's 200-character threshold and goes to 3b. The
